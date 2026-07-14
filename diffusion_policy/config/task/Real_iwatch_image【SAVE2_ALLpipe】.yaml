@@ -1,0 +1,49 @@
+name: real_iwatch_image
+
+image_shape: [3, 240, 320]
+# 更新为自己转换后的数据集目录
+# dataset_path: Data_transfer/realman_converted
+dataset_path: Data_transfer/output/iWatch
+
+shape_meta: &shape_meta
+  # acceptable types: rgb, low_dim
+  obs:
+    camera_0:
+      shape: ${task.image_shape}
+      type: rgb
+    camera_1:
+      shape: ${task.image_shape}
+      type: rgb
+    camera_2:
+      shape: ${task.image_shape}
+      type: rgb
+    camera_3:
+      shape: ${task.image_shape}
+      type: rgb
+    robot_joint:
+      shape: [14]       # 双臂 12 维 + 双夹爪 2 维（弧度/开合量）
+      type: low_dim
+    robot_joint_vel:
+      shape: [14]
+      type: low_dim
+  action:
+    shape: [14]
+
+env_runner:
+  _target_: diffusion_policy.env_runner.realman_image_runner.RealmanImageRunner
+
+dataset:
+  _target_: diffusion_policy.dataset.real_iwatch_image_dataset.RealPushTImageDataset
+  shape_meta: *shape_meta
+  dataset_path: ${task.dataset_path}
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1+${n_latency_steps}'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  n_obs_steps: ${dataset_obs_steps}
+  n_latency_steps: ${n_latency_steps}
+  use_cache: True
+  seed: 42
+  val_ratio: 0.00
+  max_train_episodes: null
+  delta_action: False
+

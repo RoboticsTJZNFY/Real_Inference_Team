@@ -1,0 +1,85 @@
+name: real_PickKun_image_10hz_no_gripper
+
+image_shape: [3, 240, 320]
+# 无夹爪对比实验：只保留 12 维臂部关节（去掉 col 6/13 夹爪）
+dataset_path: data_result/PickKun_time_10Hz_no_gripper
+
+shape_meta: &shape_meta
+  obs:
+    camera_0:
+      shape: ${task.image_shape}
+      type: rgb
+      # === 修改点: 增加增强 ===
+      transform:
+        _target_: torchvision.transforms.Compose
+        transforms:
+          - _target_: torchvision.transforms.RandomCrop
+            size: [224, 300] # 统一为 [224, 300]，与 train 配置一致
+            padding: 4       # 允许边缘偏移4个像素，模拟相机轻微抖动
+          - _target_: torchvision.transforms.ColorJitter
+            brightness: 0.1 # 轻微的光照变化增强
+            contrast: 0.1
+    camera_1:
+      shape: ${task.image_shape}
+      type: rgb
+      transform:
+        _target_: torchvision.transforms.Compose
+        transforms:
+          - _target_: torchvision.transforms.RandomCrop
+            size: [240, 320]
+            padding: 4
+          - _target_: torchvision.transforms.ColorJitter
+            brightness: 0.1
+            contrast: 0.1
+    camera_2:
+      shape: ${task.image_shape}
+      type: rgb
+      transform:
+        _target_: torchvision.transforms.Compose
+        transforms:
+          - _target_: torchvision.transforms.RandomCrop
+            size: [240, 320]
+            padding: 4
+          - _target_: torchvision.transforms.ColorJitter
+            brightness: 0.1
+            contrast: 0.1
+    camera_3:
+      shape: ${task.image_shape}
+      type: rgb
+      transform:
+        _target_: torchvision.transforms.Compose
+        transforms:
+          - _target_: torchvision.transforms.RandomCrop
+            size: [240, 320]
+            padding: 4
+          - _target_: torchvision.transforms.ColorJitter
+            brightness: 0.1
+            contrast: 0.1
+            
+    robot_joint:
+      shape: [12]
+      type: low_dim
+  action:
+    shape: [12]
+
+env_runner:
+  # 注意：如果这个Runner会在训练时试图控制真机，请务必确保在Workspace配置里把 rollout_every 设为 null
+  _target_: diffusion_policy.env_runner.realman_image_runner.RealmanImageRunner
+
+dataset:
+  # 注意：你的文件名是 real_iwatch_image_dataset.py，但里面的类名似乎是 RealPushTImageDataset
+  # 只要这个路径指向正确的文件和类名即可，这里我保留你原本的写法
+  # iwatch可以不用修改
+  _target_: diffusion_policy.dataset.real_iwatch_image_dataset.RealPushTImageDataset
+  _recursive_: False
+  shape_meta: *shape_meta
+  dataset_path: ${task.dataset_path}
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1+${n_latency_steps}'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  n_obs_steps: ${dataset_obs_steps}
+  n_latency_steps: ${n_latency_steps}
+  use_cache: True
+  seed: 42
+  val_ratio: 0.00
+  max_train_episodes: null

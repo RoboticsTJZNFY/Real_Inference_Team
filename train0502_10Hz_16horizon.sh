@@ -1,0 +1,1 @@
+bash train_scripts/train_gpu0_kun_0502_10Hz_16horizon.sh > run_log/logs_local_kun_0502_10Hz_16horizon_16horizon.txt 2>&1

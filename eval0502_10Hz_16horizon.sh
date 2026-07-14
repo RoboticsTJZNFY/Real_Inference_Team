@@ -1,0 +1,2 @@
+python eval_real_robot.py   -i /home/tongji/DP_share/DP_share/epoch=0350-train_loss=0.002.ckpt   -o data/eval_realman   --robot-type realman   --realman-config diffusion_policy/config_realman/config.yaml   --realman-camera-order cam_high,cam_left,cam_low,cam_right   --frequency 10   --steps-per-inference 8   --realman-max-steps 650   --max-duration 120   --realman-log-csv --realman-debug --realman-debug-every 50  -j
+# 在训练的时候，horizon=16, n_action_steps=8, epoch_num=500/600

@@ -1,0 +1,36 @@
+.DS_Store
+Thumbs.db
+
+# Python cache / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+conda-env/
+
+# Data, logs, and experiment outputs
+data/
+outputs/
+logs/
+wandb/
+multirun/
+
+# Model checkpoints and large binary artifacts
+*.ckpt
+*.pt
+*.pth
+*.onnx
+
+# Local editor/project settings
+.vscode/
+.idea/

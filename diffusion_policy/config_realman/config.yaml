@@ -1,0 +1,93 @@
+# Realman robot configuration for diffusion policy inference
+
+rm_left_arm:
+  config: /home/tongji/aloha/shadow_rm_aloha/config/rm_left_arm.yaml
+
+rm_right_arm:
+  config: /home/tongji/aloha/shadow_rm_aloha/config/rm_right_arm.yaml
+
+arm_axis: 6
+
+# 每步动作限幅，用于抑制绝对关节策略在真机上第一步猛冲。
+# 设为 null 可关闭限幅。
+# max_joint_delta_deg: null
+
+
+# max_gripper_delta: 0.06
+
+# 在线推理动作平滑。越小越平滑但越滞后，1.0 为关闭平滑。
+ema_alpha: 0.80
+
+# action chunk 管理器，用于降低 chunk 与 chunk 边界处的回撤/顿挫。
+# 10Hz 下 4 步约 0.4s；如果动作太慢，可优先把 max_joint_delta_deg 调大到 8~10。
+chunk_manager:
+  enabled: true
+  # 剩余动作还没用完时后台预取下一段，减少每个 chunk 边界处的等待卡顿。
+  async_inference: true
+  # 当前 chunk 剩余动作数 <= 该值时提前推理下一段，并与旧尾部做 overlap。
+  replan_threshold: 4
+  # 新 chunk 回来时保留旧队列中已经承诺执行的动作，跳过新 chunk 的过期步后再接续。
+  preserve_old_actions: true
+  # 控制队列最多保留多少步，避免异步预取后排队太长导致动作滞后。
+  max_queue_steps: 8
+  # 新旧 chunk 重叠融合步数，越大越平滑但越滞后。
+  blend_steps: 3
+  # 没有 overlap 时，从上一次输出命令过渡到新 chunk 的步数。
+  transition_steps: 4
+  # 每个控制步允许的最大关节变化量，单位：度/步。
+  max_joint_delta_deg: 6.0
+  # 每个控制步允许的最大关节增量变化量，单位：度/步^2。
+  max_joint_accel_deg: 4.0
+  # 夹爪归一化开口度每步变化上限；设为 null 可关闭。
+  max_gripper_delta: 0.08
+  max_gripper_accel: null
+
+
+# 夹爪命令会等待硬件返回，过于频繁会拖慢双臂控制周期。
+# 每 N 个控制步至少刷新一次；变化超过 deadband 时立即下发。
+gripper_command_interval: 4
+gripper_deadband: 0.015
+
+# 双臂 + 夹爪初始角度（单位：度）
+## iWatch
+#init_left_arm_angle: [0.73, 32.784, 30.937, 1.319, 89.448, -2.462, 0.0]
+#init_right_arm_angle: [4.807, 34.016, 26.357, -5.269, 93.037, 1.117, 0.0]
+
+## AirPods
+#init_left_arm_angle: [0.792 , 35.858 , 24.344 , 0.703 , 95.244 , 5.976 , 0]
+#init_right_arm_angle: [4.384 , 35.509 , 20.479 , -7.205 , 98.176 , -16.758 , 0]
+
+# PickKun
+# init_left_arm_angle: [7.384, 33.658, 21.618, 12.519, 96.972, -8.543, 0]
+# init_right_arm_angle: [2.738, 35.77, 18.013, -22.237, 103.053, 2.018, 0]
+
+# PickKun_NEW
+init_left_arm_angle: [-5.088, -5.182,69.83500000000001, 2.521,  109.232, -1.462, 0.0]
+init_right_arm_angle: [12.51, 17.931,55.173, -2.316, 98.256,-13.359, 0.0]
+
+# PickKun_NEW2
+# init_left_arm_angle: [9.008, 14.372, 20.067, 12.801, 109.885, 5.434, 0]
+# init_right_arm_angle: [-0.337, 10.494, 24.156, -19.658, 113.362, -6.661, 0]
+
+# 相机串口及参数
+cameras:
+  cam_high:
+    serial: "344422071480"
+    color_resolution: [320, 240]    #color_resolution: [640, 480]
+    depth_resolution: [320, 240]    #depth_resolution: [640, 480]
+    fps: 30
+  cam_left:
+    serial: "254522073676"
+    color_resolution: [320, 240]    #color_resolution: [640, 480]
+    depth_resolution: [320, 240]    #depth_resolution: [640, 480]
+    fps: 30
+  cam_low:
+    serial: "346222072496"
+    color_resolution: [320, 240]   #color_resolution: [640, 480]
+    depth_resolution: [320, 240]   #depth_resolution: [640, 480]
+    fps: 30
+  cam_right:
+    serial: "348522072063"
+    color_resolution: [320, 240]    #color_resolution: [640, 480]
+    depth_resolution: [320, 240]    #depth_resolution: [640, 480]
+    fps: 30 

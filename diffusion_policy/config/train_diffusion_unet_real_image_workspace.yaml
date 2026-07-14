@@ -1,0 +1,125 @@
+defaults:
+  - _self_
+  - task: Real_PickKun_image
+
+name: train_diffusion_unet_real_PickKun_10hz
+_target_: diffusion_policy.workspace.train_diffusion_unet_image_workspace.TrainDiffusionUnetImageWorkspace
+
+task_name: ${task.name}
+shape_meta: ${task.shape_meta}
+exp_name: "default"
+
+# 30Hz 训练时 16 步约等于 0.53s；切到 10Hz 后用 6 步保持接近的真实时间窗。
+horizon: 8
+n_obs_steps: 2
+# 30Hz 训练时 8 步约等于 0.27s；切到 10Hz 后用 3 步保持接近的执行时间窗。
+n_action_steps: 3
+n_latency_steps: 0
+dataset_obs_steps: ${n_obs_steps}
+past_action_visible: False
+keypoint_visible_rate: 1.0
+obs_as_global_cond: True
+
+policy:
+  _target_: diffusion_policy.policy.diffusion_unet_image_policy.DiffusionUnetImagePolicy
+  shape_meta: ${shape_meta}
+
+  horizon: ${horizon}
+  n_action_steps: ${n_action_steps}
+  n_obs_steps: ${n_obs_steps}
+  
+  noise_scheduler:
+    _target_: diffusers.schedulers.scheduling_ddim.DDIMScheduler
+    num_train_timesteps: 100
+    beta_start: 0.0001
+    beta_end: 0.02
+    beta_schedule: squaredcos_cap_v2
+    clip_sample: True
+    set_alpha_to_one: True
+    steps_offset: 0
+    prediction_type: epsilon
+
+  obs_encoder:
+    _target_: diffusion_policy.model.vision.multi_image_obs_encoder.MultiImageObsEncoder
+    shape_meta: ${shape_meta}
+    rgb_model:
+      _target_: diffusion_policy.model.vision.model_getter.get_resnet
+      name: resnet18
+      weights: IMAGENET1K_V1
+    resize_shape: null
+    crop_shape: [224, 300] # 注意：这里要配合下面的 RandomCrop 使用
+    random_crop: True
+    use_group_norm: True
+    share_rgb_model: False
+    imagenet_norm: True
+
+
+dataloader:
+  batch_size: 64
+  num_workers: 8       # 降回 4，避免 ZipStore 多进程锁竞争
+  shuffle: True
+  pin_memory: True
+  persistent_workers: True # 关键！保持 Worker 存活，避免每个 Epoch 重启进程的开销
+
+val_dataloader:
+  batch_size: 64
+  num_workers: 12
+  shuffle: False
+  pin_memory: True
+  persistent_workers: True # 同上
+
+ema:
+  _target_: diffusion_policy.model.diffusion.ema_model.EMAModel
+  update_after_step: 0
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1.0e-4
+  betas: [0.95, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-6  #1.0e-6
+
+training:
+  device: "cuda:0"
+  seed: 42
+  debug: False
+  resume: True
+  # optimization
+  lr_scheduler: cosine
+  lr_warmup_steps: 1000  # 500
+  # === 修改点 1: 减少 Epochs ===
+  num_epochs: 400       # 从 1000 降到 150，防止过拟合，且节省时间
+  gradient_accumulate_every: 1
+  use_ema: True
+  freeze_encoder: False
+  # training loop control
+  # === 修改点 2: 调整频率 ===
+  rollout_every: null   # 真机训练通常不自动跑测试
+  checkpoint_every: 100  # 每 50 轮保存一次
+  val_every: 100         # 每 50 轮验证一次
+  sample_every: 100      # 每 50 轮采样一次，监控生成质量
+  max_train_steps: null
+  max_val_steps: null
+  tqdm_interval_sec: 1.0
+
+logging:
+  project: diffusion_policy_debug
+  resume: True
+  mode: online
+  name: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+  tags: ["${name}", "${task_name}", "${exp_name}"]
+  id: null
+  group: null
+
+checkpoint:
+  topk:
+    monitor_key: train_loss
+    mode: min
+    k: 5
+    format_str: 'epoch={epoch:04d}-train_loss={train_loss:.3f}.ckpt'
+  save_last_ckpt: True
+  save_last_snapshot: False

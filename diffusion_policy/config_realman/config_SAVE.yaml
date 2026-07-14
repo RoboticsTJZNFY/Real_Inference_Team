@@ -1,0 +1,39 @@
+# Realman robot configuration for diffusion policy inference
+
+rm_left_arm:
+  config: /home/rm/aloha/shadow_rm_aloha/config/rm_left_arm.yaml
+
+rm_right_arm:
+  config: /home/rm/aloha/shadow_rm_aloha/config/rm_right_arm.yaml
+
+arm_axis: 6
+
+# 双臂 + 夹爪初始角度（单位：度）
+init_left_arm_angle: [-12.479000000000001, -5.71, 49.129, -0.425, 115.927, -9.177, 0.0]
+init_right_arm_angle: [11.744, -2.988, 61.875, -2.9250000000000003, 109.333,15.468, 0.0]
+
+# 相机串口及参数
+cameras:
+  cam_high:
+    serial: "344422071480"
+    color_resolution: [640, 480]
+    depth_resolution: [640, 480]
+    fps: 30
+  cam_left:
+    serial: "254522073676"
+    color_resolution: [640, 480]
+    depth_resolution: [640, 480]
+    fps: 30
+  cam_low:
+    serial: "346222072496"
+    color_resolution: [640, 480]
+    depth_resolution: [640, 480]
+    fps: 30
+  cam_right:
+    serial: "348522072063"
+    color_resolution: [640, 480]
+    depth_resolution: [640, 480]
+    fps: 30
+
+
+
