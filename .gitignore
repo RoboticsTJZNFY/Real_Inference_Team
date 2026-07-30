@@ -24,6 +24,7 @@ outputs/
 logs/
 wandb/
 multirun/
+train_outputs/
 
 # Model checkpoints and large binary artifacts
 *.ckpt

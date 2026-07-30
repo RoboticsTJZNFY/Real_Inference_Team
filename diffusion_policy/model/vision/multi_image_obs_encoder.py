@@ -123,6 +123,7 @@ class MultiImageObsEncoder(ModuleAttrMixin):
         self.rgb_keys = rgb_keys
         self.low_dim_keys = low_dim_keys
         self.key_shape_map = key_shape_map
+        self.imagenet_norm = imagenet_norm
 
     def forward(self, obs_dict):
         batch_size = None
@@ -138,6 +139,10 @@ class MultiImageObsEncoder(ModuleAttrMixin):
                 else:
                     assert batch_size == img.shape[0]
                 assert img.shape[1:] == self.key_shape_map[key]
+                # Diffusion Policy normalizes RGB to [-1, 1]. ImageNet
+                # normalization in key_transform_map expects [0, 1].
+                if self.imagenet_norm:
+                    img = (img + 1.0) * 0.5
                 img = self.key_transform_map[key](img)
                 imgs.append(img)
             # (N*B,C,H,W)
@@ -160,6 +165,10 @@ class MultiImageObsEncoder(ModuleAttrMixin):
                 else:
                     assert batch_size == img.shape[0]
                 assert img.shape[1:] == self.key_shape_map[key]
+                # Diffusion Policy normalizes RGB to [-1, 1]. ImageNet
+                # normalization in key_transform_map expects [0, 1].
+                if self.imagenet_norm:
+                    img = (img + 1.0) * 0.5
                 img = self.key_transform_map[key](img)
                 feature = self.key_model_map[key](img)
                 features.append(feature)

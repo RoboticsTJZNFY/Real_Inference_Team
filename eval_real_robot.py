@@ -24,8 +24,7 @@ Press "S" to stop evaluation and gain control back.
 import time
 import csv
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, cast
+from typing import List, Mapping, cast
 from multiprocessing.managers import SharedMemoryManager
 import click
 import cv2
@@ -71,333 +70,6 @@ def _safe_float(value: object, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
-
-
-def _predict_action_chunk(
-    *,
-    policy: BaseImagePolicy,
-    obs_dict: Mapping[str, torch.Tensor],
-    action_offset: int,
-    steps_per_inference: int,
-) -> Tuple[np.ndarray, float]:
-    infer_start = time.perf_counter()
-    with torch.no_grad():
-        result = policy.predict_action(cast(Dict[str, torch.Tensor], obs_dict))
-        action_seq = result["action"][0].detach().cpu().numpy()
-    infer_ms = (time.perf_counter() - infer_start) * 1000.0
-
-    start_idx = action_offset
-    end_idx = start_idx + steps_per_inference
-    return action_seq[start_idx:end_idx], infer_ms
-
-
-class ActionChunkManager:
-    """
-    Smooths the handoff between successive policy action chunks.
-
-    Realman inference runs a synchronous control loop: the policy predicts a
-    short sequence, then the loop consumes it one action at a time. If we switch
-    directly from the tail of one chunk to the head of the next, diffusion noise
-    and observation latency can create visible pull-back at chunk boundaries.
-    This manager keeps a small overlap, blends chunk boundaries, and optionally
-    limits command velocity/acceleration before actions reach the robot driver.
-    """
-
-    def __init__(
-        self,
-        *,
-        action_dim: int,
-        arm_axis: int,
-        steps_per_inference: int,
-        config: Optional[Mapping[str, Any]] = None,
-    ) -> None:
-        config = dict(config or {})
-        self.enabled = bool(config.get("enabled", False))
-        self.async_inference = bool(config.get("async_inference", self.enabled))
-        self.action_dim = int(action_dim)
-        self.arm_axis = int(arm_axis)
-        self.steps_per_inference = int(steps_per_inference)
-
-        self.replan_threshold = int(config.get("replan_threshold", 0))
-        self.blend_steps = int(config.get("blend_steps", 0))
-        self.transition_steps = int(config.get("transition_steps", self.blend_steps))
-        self.preserve_old_actions = bool(config.get("preserve_old_actions", True))
-        self.max_queue_steps = int(config.get("max_queue_steps", self.steps_per_inference))
-        self.max_joint_delta = self._deg_to_rad_or_none(config.get("max_joint_delta_deg"))
-        self.max_joint_accel = self._deg_to_rad_or_none(config.get("max_joint_accel_deg"))
-        self.max_gripper_delta = self._float_or_none(config.get("max_gripper_delta"))
-        self.max_gripper_accel = self._float_or_none(config.get("max_gripper_accel"))
-
-        if not self.enabled:
-            self.replan_threshold = 0
-            self.blend_steps = 0
-            self.transition_steps = 0
-            self.max_joint_delta = None
-            self.max_joint_accel = None
-            self.max_gripper_delta = None
-            self.max_gripper_accel = None
-            self.async_inference = False
-            self.preserve_old_actions = False
-
-        self.replan_threshold = max(0, min(self.replan_threshold, self.steps_per_inference - 1))
-        self.blend_steps = max(0, self.blend_steps)
-        self.transition_steps = max(0, self.transition_steps)
-        self.max_queue_steps = max(1, self.max_queue_steps)
-
-        self._queue: List[np.ndarray] = []
-        self._last_output: Optional[np.ndarray] = None
-        self._last_delta: Optional[np.ndarray] = None
-        self.last_update_debug: Dict[str, Any] = {}
-        self.last_emit_debug: Dict[str, Any] = {}
-
-    @property
-    def pending_count(self) -> int:
-        return len(self._queue)
-
-    @property
-    def mode(self) -> str:
-        return "chunk_manager" if self.enabled else "fifo"
-
-    def should_infer(self) -> bool:
-        if not self._queue:
-            return True
-        return self.enabled and len(self._queue) <= self.replan_threshold
-
-    def update(self, action_seq: np.ndarray, skip_steps: Optional[int] = None) -> None:
-        action_seq = np.asarray(action_seq, dtype=float)
-        if action_seq.ndim != 2 or action_seq.shape[-1] != self.action_dim:
-            raise ValueError(
-                f"期待 action chunk 形状为 (N, {self.action_dim})，当前 {action_seq.shape}"
-            )
-        if len(action_seq) == 0:
-            self.last_update_debug = {
-                "update_applied": False,
-                "reason": "empty_action_seq",
-            }
-            return
-
-        old_queue = [a.copy() for a in self._queue]
-        reference = old_queue[0] if old_queue else self._last_output
-        raw_first_delta_deg = self._max_abs_joint_delta_deg(reference, action_seq[0])
-
-        if not self.enabled:
-            self._queue = [a.copy() for a in action_seq]
-            self.last_update_debug = {
-                "update_applied": True,
-                "blend_applied": False,
-                "transition_applied": False,
-                "old_pending": len(old_queue),
-                "new_chunk": len(action_seq),
-                "raw_first_delta_deg": raw_first_delta_deg,
-                "queued_first_delta_deg": raw_first_delta_deg,
-            }
-            return
-
-        new_queue = [a.copy() for a in action_seq]
-        if self.preserve_old_actions:
-            skip = len(old_queue) if skip_steps is None else max(0, int(skip_steps))
-            skip_applied = min(skip, len(new_queue) - 1)
-            tail = [a.copy() for a in new_queue[skip_applied:]]
-            if not tail:
-                tail = [new_queue[-1].copy()]
-
-            seam_anchor = old_queue[-1] if old_queue else self._last_output
-            raw_seam_delta_deg = self._max_abs_joint_delta_deg(seam_anchor, tail[0])
-            transition = 0
-            transition_applied = False
-            if seam_anchor is not None:
-                transition = min(self.transition_steps, len(tail))
-                if transition > 0:
-                    for idx in range(transition):
-                        weight = self._smoothstep((idx + 1) / (transition + 1))
-                        tail[idx] = (1.0 - weight) * seam_anchor + weight * tail[idx]
-                    transition_applied = True
-
-            self._queue = (old_queue + tail)[: self.max_queue_steps]
-            queued_first_delta_deg = self._max_abs_joint_delta_deg(reference, self._queue[0])
-            queued_seam_delta_deg = self._max_abs_joint_delta_deg(
-                seam_anchor,
-                self._queue[len(old_queue)] if len(self._queue) > len(old_queue) else None,
-            )
-            self.last_update_debug = {
-                "update_applied": True,
-                "blend_applied": False,
-                "transition_applied": transition_applied,
-                "old_pending": len(old_queue),
-                "old_preserved": len(old_queue),
-                "new_chunk": len(action_seq),
-                "skip_steps": skip,
-                "skip_steps_applied": skip_applied,
-                "blend_steps_applied": 0,
-                "transition_steps_applied": transition if transition_applied else 0,
-                "raw_first_delta_deg": raw_first_delta_deg,
-                "queued_first_delta_deg": queued_first_delta_deg,
-                "raw_seam_delta_deg": raw_seam_delta_deg,
-                "queued_seam_delta_deg": queued_seam_delta_deg,
-                "queue_len_after_update": len(self._queue),
-            }
-            return
-
-        overlap = min(self.blend_steps, len(old_queue), len(new_queue))
-        blend_applied = overlap > 0
-        if blend_applied:
-            for idx in range(overlap):
-                weight = self._smoothstep((idx + 1) / (overlap + 1))
-                new_queue[idx] = (1.0 - weight) * old_queue[idx] + weight * new_queue[idx]
-
-        transition = 0
-        transition_applied = False
-        if not old_queue and self._last_output is not None and self.transition_steps > 1:
-            transition = min(self.transition_steps, len(new_queue))
-            if transition > 1:
-                target = new_queue[transition - 1].copy()
-                for idx in range(transition):
-                    weight = self._smoothstep((idx + 1) / transition)
-                    new_queue[idx] = (1.0 - weight) * self._last_output + weight * target
-                transition_applied = True
-
-        self._queue = new_queue
-        queued_first_delta_deg = self._max_abs_joint_delta_deg(reference, self._queue[0])
-        self.last_update_debug = {
-            "update_applied": True,
-            "blend_applied": blend_applied,
-            "transition_applied": transition_applied,
-            "old_pending": len(old_queue),
-            "new_chunk": len(action_seq),
-            "blend_steps_applied": overlap,
-            "transition_steps_applied": transition if transition_applied else 0,
-            "raw_first_delta_deg": raw_first_delta_deg,
-            "queued_first_delta_deg": queued_first_delta_deg,
-            "raw_seam_delta_deg": raw_first_delta_deg,
-            "queued_seam_delta_deg": queued_first_delta_deg,
-            "queue_len_after_update": len(self._queue),
-        }
-
-    def pop(self) -> np.ndarray:
-        if not self._queue:
-            raise RuntimeError("ActionChunkManager 队列为空，无法 pop 动作")
-
-        raw_action = self._queue.pop(0)
-        action, limit_debug = self._apply_limits(raw_action)
-
-        emitted_delta_deg = self._max_abs_joint_delta_deg(self._last_output, action)
-        if self._last_output is None:
-            self._last_delta = None
-        else:
-            self._last_delta = action - self._last_output
-        self._last_output = action.copy()
-
-        self.last_emit_debug = {
-            "limit_applied": limit_debug["limit_applied"],
-            "velocity_limit_applied": limit_debug["velocity_limit_applied"],
-            "accel_limit_applied": limit_debug["accel_limit_applied"],
-            "emitted_delta_deg": emitted_delta_deg,
-            "pending_after_pop": len(self._queue),
-        }
-        return action
-
-    def _apply_limits(self, raw_action: np.ndarray) -> Tuple[np.ndarray, Dict[str, bool]]:
-        action = raw_action.copy()
-        velocity_limit_applied = False
-        accel_limit_applied = False
-
-        if not self.enabled or self._last_output is None:
-            return action, {
-                "limit_applied": False,
-                "velocity_limit_applied": False,
-                "accel_limit_applied": False,
-            }
-
-        delta = action - self._last_output
-        limited_delta = delta.copy()
-
-        if self.max_joint_accel is not None and self._last_delta is not None:
-            joint_accel = limited_delta[self.joint_indices] - self._last_delta[self.joint_indices]
-            clipped_accel = np.clip(joint_accel, -self.max_joint_accel, self.max_joint_accel)
-            accel_limit_applied = accel_limit_applied or (
-                not np.allclose(joint_accel, clipped_accel)
-            )
-            limited_delta[self.joint_indices] = (
-                self._last_delta[self.joint_indices] + clipped_accel
-            )
-
-        if self.max_joint_delta is not None:
-            joint_delta = limited_delta[self.joint_indices]
-            clipped_joint_delta = np.clip(joint_delta, -self.max_joint_delta, self.max_joint_delta)
-            velocity_limit_applied = velocity_limit_applied or (
-                not np.allclose(joint_delta, clipped_joint_delta)
-            )
-            limited_delta[self.joint_indices] = clipped_joint_delta
-
-        if self.max_gripper_accel is not None and self._last_delta is not None:
-            gripper_accel = (
-                limited_delta[self.gripper_indices] - self._last_delta[self.gripper_indices]
-            )
-            clipped_gripper_accel = np.clip(
-                gripper_accel, -self.max_gripper_accel, self.max_gripper_accel
-            )
-            accel_limit_applied = accel_limit_applied or (
-                not np.allclose(gripper_accel, clipped_gripper_accel)
-            )
-            limited_delta[self.gripper_indices] = (
-                self._last_delta[self.gripper_indices] + clipped_gripper_accel
-            )
-
-        if self.max_gripper_delta is not None:
-            gripper_delta = limited_delta[self.gripper_indices]
-            clipped_gripper_delta = np.clip(
-                gripper_delta, -self.max_gripper_delta, self.max_gripper_delta
-            )
-            velocity_limit_applied = velocity_limit_applied or (
-                not np.allclose(gripper_delta, clipped_gripper_delta)
-            )
-            limited_delta[self.gripper_indices] = clipped_gripper_delta
-
-        action = self._last_output + limited_delta
-        action[self.gripper_indices] = np.clip(action[self.gripper_indices], 0.0, 1.0)
-        return action, {
-            "limit_applied": velocity_limit_applied or accel_limit_applied,
-            "velocity_limit_applied": velocity_limit_applied,
-            "accel_limit_applied": accel_limit_applied,
-        }
-
-    @property
-    def joint_indices(self) -> Sequence[int]:
-        return [
-            idx for idx in range(self.action_dim)
-            if idx not in (self.arm_axis, self.arm_axis * 2 + 1)
-        ]
-
-    @property
-    def gripper_indices(self) -> Sequence[int]:
-        return [self.arm_axis, self.arm_axis * 2 + 1]
-
-    def _max_abs_joint_delta_deg(
-        self,
-        reference: Optional[np.ndarray],
-        action: Optional[np.ndarray],
-    ) -> float:
-        if reference is None or action is None:
-            return 0.0
-        delta = np.asarray(action, dtype=float) - np.asarray(reference, dtype=float)
-        return float(np.max(np.abs(np.degrees(delta[self.joint_indices]))))
-
-    @staticmethod
-    def _smoothstep(x: float) -> float:
-        x = float(np.clip(x, 0.0, 1.0))
-        return x * x * (3.0 - 2.0 * x)
-
-    @staticmethod
-    def _deg_to_rad_or_none(value: object) -> Optional[float]:
-        if value is None:
-            return None
-        return float(np.deg2rad(float(value)))
-
-    @staticmethod
-    def _float_or_none(value: object) -> Optional[float]:
-        if value is None:
-            return None
-        return float(value)
 
 
 def run_realman(
@@ -466,27 +138,7 @@ def run_realman(
         time.sleep(dt)
 
     policy.reset()
-    chunk_manager = ActionChunkManager(
-        action_dim=env.arm_axis * 2 + 2,
-        arm_axis=env.arm_axis,
-        steps_per_inference=steps_per_inference,
-        config=cast(Mapping[str, Any], getattr(env, "_cfg", {}).get("chunk_manager", {})),
-    )
-    print(
-        "Realman action chunk mode: "
-        f"{chunk_manager.mode}, "
-        f"async_inference={chunk_manager.async_inference}, "
-        f"preserve_old_actions={chunk_manager.preserve_old_actions}, "
-        f"replan_threshold={chunk_manager.replan_threshold}, "
-        f"blend_steps={chunk_manager.blend_steps}, "
-        f"transition_steps={chunk_manager.transition_steps}"
-    )
-    inference_executor: Optional[ThreadPoolExecutor] = None
-    inference_future: Optional[Future] = None
-    inference_submit_pending: Optional[int] = None
-    if chunk_manager.async_inference:
-        inference_executor = ThreadPoolExecutor(max_workers=1)
-
+    pending_actions: List[np.ndarray] = []
     step_count = 0
     t_start = time.time()
     last_status_print = t_start
@@ -552,72 +204,28 @@ def run_realman(
             prep_ms = (time.perf_counter() - prep_start) * 1000.0
 
             did_infer = False
-            submitted_infer = False
             infer_ms = 0.0
-            chunk_debug: Dict[str, Any] = {}
-            if inference_executor is None:
-                if chunk_manager.should_infer():
-                    did_infer = True
-                    action_seq, infer_ms = _predict_action_chunk(
-                        policy=policy,
-                        obs_dict=obs_dict,
-                        action_offset=action_offset,
-                        steps_per_inference=steps_per_inference,
-                    )
+            if not pending_actions:
+                did_infer = True
+                with torch.no_grad():
+                    infer_start = time.perf_counter()
+                    result = policy.predict_action(obs_dict)
+                    infer_ms = (time.perf_counter() - infer_start) * 1000.0
                     last_inference_ms = infer_ms
-                    if action_seq.shape[0] == 0:
-                        continue
-                    chunk_manager.update(action_seq)
-                    chunk_debug.update(chunk_manager.last_update_debug)
-            else:
-                if inference_future is not None and inference_future.done():
-                    did_infer = True
-                    action_seq, infer_ms = inference_future.result()
-                    skip_steps = inference_submit_pending
-                    inference_future = None
-                    inference_submit_pending = None
-                    last_inference_ms = infer_ms
-                    if action_seq.shape[0] == 0:
-                        continue
-                    chunk_manager.update(action_seq, skip_steps=skip_steps)
-                    chunk_debug.update(chunk_manager.last_update_debug)
+                    action_seq = result["action"][0].detach().cpu().numpy()
+                
+                start_idx = action_offset
+                end_idx = start_idx + steps_per_inference
+                action_seq = action_seq[start_idx:end_idx]
+                
+                if action_seq.shape[0] == 0:
+                    continue
+                
+                # 将 (N, 7) 的数组拆分成 N 个 (7,) 的一维数组存入列表
+                pending_actions = [a for a in action_seq]
 
-                if chunk_manager.should_infer() and inference_future is None:
-                    inference_submit_pending = chunk_manager.pending_count
-                    inference_future = inference_executor.submit(
-                        _predict_action_chunk,
-                        policy=policy,
-                        obs_dict=obs_dict,
-                        action_offset=action_offset,
-                        steps_per_inference=steps_per_inference,
-                    )
-                    submitted_infer = True
-
-                if chunk_manager.pending_count == 0:
-                    if inference_future is None:
-                        inference_submit_pending = chunk_manager.pending_count
-                        inference_future = inference_executor.submit(
-                            _predict_action_chunk,
-                            policy=policy,
-                            obs_dict=obs_dict,
-                            action_offset=action_offset,
-                            steps_per_inference=steps_per_inference,
-                        )
-                        submitted_infer = True
-                    did_infer = True
-                    action_seq, infer_ms = inference_future.result()
-                    skip_steps = inference_submit_pending
-                    inference_future = None
-                    inference_submit_pending = None
-                    last_inference_ms = infer_ms
-                    if action_seq.shape[0] == 0:
-                        continue
-                    chunk_manager.update(action_seq, skip_steps=skip_steps)
-                    chunk_debug.update(chunk_manager.last_update_debug)
-
-            # 取出 manager 平滑后的下一个动作，可以直接传给 env.step
-            action = chunk_manager.pop()
-            chunk_debug.update(chunk_manager.last_emit_debug)
+            # 取出列表中的第一个动作，它是 (7,) 维度，可以直接传给 env.step
+            action = pending_actions.pop(0)
             step_start = time.perf_counter()
             env.step(action)
             step_ms = (time.perf_counter() - step_start) * 1000.0
@@ -631,11 +239,10 @@ def run_realman(
                 csv_writer.writerow([step_count] + log_action.tolist())
 
             compute_ms = (time.perf_counter() - iter_perf_start) * 1000.0
-            cycle_target = iter_start + dt
-            sleep_s = max(0.0, cycle_target - time.time())
+            sleep_s = max(0.0, dt - compute_ms / 1000.0)
             sleep_ms = sleep_s * 1000.0
             overrun_ms = max(0.0, compute_ms - dt * 1000.0)
-            precise_wait(cycle_target, time_func=time.time)
+            time.sleep(sleep_s)
             cycle_time = time.time() - iter_start
             actual_fps = 1.0 / max(cycle_time, 1e-6)
             if actual_fps_ema == 0.0:
@@ -675,20 +282,7 @@ def run_realman(
                     f"overrun_ms={overrun_ms:.1f} "
                     f"actual_fps={actual_fps_ema:.2f} "
                     f"did_infer={int(did_infer)} "
-                    f"submitted_infer={int(submitted_infer)} "
-                    f"infer_pending={int(inference_future is not None)} "
-                    f"pending={chunk_manager.pending_count} "
-                    f"chunk_mode={chunk_manager.mode} "
-                    f"chunk_blend={int(_safe_float(chunk_debug.get('blend_steps_applied', 0.0)))} "
-                    f"chunk_transition={int(_safe_float(chunk_debug.get('transition_steps_applied', 0.0)))} "
-                    f"chunk_limit={int(bool(chunk_debug.get('limit_applied', False)))} "
-                    f"chunk_keep={int(_safe_float(chunk_debug.get('old_preserved', 0.0)))} "
-                    f"chunk_skip={int(_safe_float(chunk_debug.get('skip_steps_applied', 0.0)))} "
-                    f"chunk_raw_jump_deg={_safe_float(chunk_debug.get('raw_first_delta_deg', 0.0)):.3f} "
-                    f"chunk_queue_jump_deg={_safe_float(chunk_debug.get('queued_first_delta_deg', 0.0)):.3f} "
-                    f"chunk_raw_seam_deg={_safe_float(chunk_debug.get('raw_seam_delta_deg', 0.0)):.3f} "
-                    f"chunk_queue_seam_deg={_safe_float(chunk_debug.get('queued_seam_delta_deg', 0.0)):.3f} "
-                    f"chunk_emit_delta_deg={_safe_float(chunk_debug.get('emitted_delta_deg', 0.0)):.3f} "
+                    f"pending={len(pending_actions)} "
                     f"camera_ms=({camera_ms_str})"
                 )
                 print(
@@ -707,7 +301,6 @@ def run_realman(
                     f"raw_gripper=(L={raw_action_dbg[env.arm_axis]:.3f}, R={raw_action_dbg[env.arm_axis * 2 + 1]:.3f}) "
                     f"exec_gripper_norm=(L={_safe_float(step_debug.get('left_gripper_cmd_norm', 0.0)):.3f}, R={_safe_float(step_debug.get('right_gripper_cmd_norm', 0.0)):.3f}) "
                     f"driver_units=(L={int(_safe_float(step_debug.get('left_gripper_driver_units', 0.0)))}, R={int(_safe_float(step_debug.get('right_gripper_driver_units', 0.0)))}) "
-                    f"gripper_sent=(L={int(bool(step_debug.get('left_gripper_sent', False)))}, R={int(bool(step_debug.get('right_gripper_sent', False)))}) "
                     f"ema_applied={step_debug.get('ema_applied', False)} "
                     f"max_abs_delta_deg=(L={np.max(np.abs(left_delta)):.3f}, R={np.max(np.abs(right_delta)):.3f})"
                 )
@@ -719,7 +312,6 @@ def run_realman(
                     f"target_fps={frequency:.1f} "
                     f"actual_fps={actual_fps_ema:.2f} "
                     f"infer_ms={last_inference_ms:.1f} "
-                    f"pending={chunk_manager.pending_count} "
                     f"gripper=(L={action[6]:.3f}, R={action[13]:.3f})"
                 )
                 last_status_print = now
@@ -729,8 +321,6 @@ def run_realman(
         print("Realman evaluation interrupted by user.")
     finally:
         env.close()
-        if inference_executor is not None:
-            inference_executor.shutdown(wait=True)
         if csv_file is not None:
             csv_file.close()
         print(f"Realman evaluation finished. Executed {step_count} steps.")
@@ -787,7 +377,15 @@ def main(input, output, robot_type, robot_ip, realman_config, realman_camera_ord
     # hacks for method-specific setup.
     action_offset = 0
     delta_action = False
-    if 'diffusion' in cfg.name:
+    # Experiment names may be overridden during training, so also identify
+    # diffusion checkpoints from their workspace class.
+    policy_target = str(getattr(cfg, '_target_', '')).lower()
+    is_diffusion_policy = (
+        'diffusion' in str(cfg.name).lower()
+        or 'traindiffusionunet' in policy_target
+    )
+
+    if is_diffusion_policy:
         # diffusion model
         policy: BaseImagePolicy
         policy = workspace.model

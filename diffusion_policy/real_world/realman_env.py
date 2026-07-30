@@ -1,11 +1,29 @@
 from __future__ import annotations
 
+import os
+import sys
 import time
 import yaml
 import logging
 import numpy as np
 from pathlib import Path
 from typing import Dict, List, Optional, Mapping, Union
+
+
+def _prepend_aloha_python_paths() -> None:
+    aloha_root = Path(os.environ.get("ALOHA_ROOT", "/home/tongji/aloha")).expanduser()
+    paths = [
+        aloha_root / "shadow_camera" / "src",
+        aloha_root / "shadow_rm_aloha" / "src",
+        aloha_root,
+    ]
+    for path in reversed(paths):
+        path_str = str(path)
+        if path.exists() and path_str not in sys.path:
+            sys.path.insert(0, path_str)
+
+
+_prepend_aloha_python_paths()
 
 from RealMan_Control.realman_arm import RmArm
 from RealMan_Control.realsense import RealSenseCamera
